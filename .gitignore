@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+
+# Downloaded logs
+logs/
+
+# Download tracker state
+.downloaded_logs.json
+
+# IDE
+.idea/
+.vscode/
+*.swp

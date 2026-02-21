@@ -1,0 +1,187 @@
+from __future__ import annotations
+
+import stat
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import paramiko
+from rich.progress import (
+    BarColumn,
+    DownloadColumn,
+    Progress,
+    TextColumn,
+    TransferSpeedColumn,
+)
+
+from .config import RoborioConfig
+from .download_tracker import DownloadTracker
+
+
+@dataclass
+class RemoteFile:
+    remote_path: str
+    filename: str
+    size: int
+
+    @property
+    def full_path(self) -> str:
+        return f"{self.remote_path}/{self.filename}"
+
+
+class LogDownloader:
+    """SFTP client for downloading log files from the roboRIO."""
+
+    MAX_RETRIES = 3
+    RETRY_DELAY = 2.0
+
+    def __init__(
+        self,
+        roborio: RoborioConfig,
+        remote_paths: list[str],
+        file_extensions: list[str],
+        local_dir: Path,
+        tracker: DownloadTracker,
+    ) -> None:
+        self._roborio = roborio
+        self._remote_paths = remote_paths
+        self._file_extensions = file_extensions
+        self._local_dir = local_dir
+        self._tracker = tracker
+        self._client: paramiko.SSHClient | None = None
+        self._sftp: paramiko.SFTPClient | None = None
+
+    def connect(self) -> None:
+        """Establish SFTP connection to the roboRIO."""
+        self._client = paramiko.SSHClient()
+        self._client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        self._client.connect(
+            hostname=self._roborio.address,
+            username=self._roborio.username,
+            password=self._roborio.password,
+            look_for_keys=False,
+            allow_agent=False,
+            timeout=5.0,
+        )
+        self._sftp = self._client.open_sftp()
+
+    def disconnect(self) -> None:
+        """Close the SFTP session."""
+        if self._sftp:
+            self._sftp.close()
+            self._sftp = None
+        if self._client:
+            self._client.close()
+            self._client = None
+
+    def list_remote_files(self) -> list[RemoteFile]:
+        """Scan all configured remote paths for matching log files."""
+        if self._sftp is None:
+            raise RuntimeError("Not connected — call connect() first")
+
+        files: list[RemoteFile] = []
+        for remote_path in self._remote_paths:
+            try:
+                entries = self._sftp.listdir_attr(remote_path)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                continue
+
+            for entry in entries:
+                if not stat.S_ISREG(entry.st_mode or 0):
+                    continue
+                if self._file_extensions:
+                    if not any(entry.filename.endswith(ext) for ext in self._file_extensions):
+                        continue
+                files.append(
+                    RemoteFile(
+                        remote_path=remote_path,
+                        filename=entry.filename,
+                        size=entry.st_size or 0,
+                    )
+                )
+        return files
+
+    def list_new_files(self) -> list[RemoteFile]:
+        """Return only files that haven't been downloaded yet."""
+        return [
+            f
+            for f in self.list_remote_files()
+            if not self._tracker.is_downloaded(f.remote_path, f.filename, f.size)
+        ]
+
+    def download_files(
+        self, files: list[RemoteFile], *, ignore_tracker: bool = False
+    ) -> list[Path]:
+        """Download files from the roboRIO, showing a progress bar.
+
+        Returns the list of local paths for successfully downloaded files.
+        """
+        if self._sftp is None:
+            raise RuntimeError("Not connected — call connect() first")
+
+        self._local_dir.mkdir(parents=True, exist_ok=True)
+        downloaded: list[Path] = []
+
+        progress = Progress(
+            TextColumn("  [bold blue]{task.fields[tree_prefix]}"),
+            TextColumn("{task.fields[filename]}", style="white"),
+            BarColumn(),
+            DownloadColumn(),
+            TransferSpeedColumn(),
+        )
+
+        with progress:
+            for i, remote_file in enumerate(files):
+                is_last = i == len(files) - 1
+                tree_prefix = "\u2514\u2500" if is_last else "\u251c\u2500"
+                local_path = self._local_dir / remote_file.filename
+                task_id = progress.add_task(
+                    remote_file.filename,
+                    total=remote_file.size,
+                    filename=remote_file.filename,
+                    tree_prefix=tree_prefix,
+                )
+
+                try:
+                    self._sftp.get(
+                        remote_file.full_path,
+                        str(local_path),
+                        callback=lambda transferred, total, _tid=task_id: progress.update(
+                            _tid, completed=transferred
+                        ),
+                    )
+                    progress.update(task_id, completed=remote_file.size)
+                    if not ignore_tracker:
+                        self._tracker.mark_downloaded(
+                            remote_file.remote_path,
+                            remote_file.filename,
+                            remote_file.size,
+                        )
+                    downloaded.append(local_path)
+                except Exception:
+                    # Clean up partial download
+                    if local_path.exists():
+                        local_path.unlink()
+                    raise
+
+        return downloaded
+
+    def connect_with_retry(self) -> bool:
+        """Attempt to connect with retries. Returns True on success."""
+        for attempt in range(1, self.MAX_RETRIES + 1):
+            try:
+                self.connect()
+                return True
+            except Exception:
+                if attempt < self.MAX_RETRIES:
+                    time.sleep(self.RETRY_DELAY)
+        return False
+
+    def __enter__(self) -> LogDownloader:
+        self.connect()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.disconnect()

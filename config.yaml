@@ -1,0 +1,27 @@
+team_number: 1756
+
+roborio:
+  # Address is derived from team number (10.17.56.2) but can be overridden
+  address: null  # null = auto-derive from team_number
+  username: lvuser
+  password: ""
+
+networktables:
+  # NT key to monitor for robot enabled state (boolean)
+  # The robot code must publish this key (see robot_snippet/)
+  enabled_key: "/Robot/Enabled"
+  # Seconds to wait after disable before downloading (lets logs flush)
+  download_delay: 3.0
+
+download:
+  # Local directory to save downloaded logs
+  local_dir: "./logs"
+  # Remote paths to scan for log files on roboRIO
+  remote_paths:
+    - "/home/lvuser/logs"
+    - "/U/logs"
+  # File extensions to download (empty = all files)
+  file_extensions:
+    - ".wpilog"
+  # File to track already-downloaded files
+  tracker_file: ".downloaded_logs.json"
