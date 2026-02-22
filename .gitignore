@@ -19,6 +19,9 @@ logs/
 # NetworkTables runtime state
 networktables.json
 
+# Rust build artifacts
+wpilog-split/target/
+
 # IDE
 .idea/
 .vscode/

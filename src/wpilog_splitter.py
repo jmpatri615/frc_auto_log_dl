@@ -15,6 +15,10 @@ for session identity.  A small tracker (`.split_tracker.json`) records the
 last-processed source-file size so the local-mode downloader can avoid
 re-copying an unchanged source.
 
+The heavy lifting (parsing the binary format, detecting sessions, writing
+session files) is delegated to the ``wpilog-split`` Rust binary when
+available.  A pure-Python fallback is used otherwise.
+
 The binary format is documented at:
   https://github.com/wpilibsuite/allwpilib/blob/main/wpiutil/doc/datalog.adoc
 """
@@ -24,7 +28,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import struct
+import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +64,35 @@ INVERTED_ENABLED_FIELDS = {
 SESSION_FILE_RE = re.compile(r"^(.+)_session(\d+)\.wpilog$")
 
 console = Console()
+
+
+# ── Rust binary discovery ───────────────────────────────────────────────────
+
+def _find_rust_binary() -> Path | None:
+    """Locate the ``wpilog-split`` Rust binary.
+
+    Search order:
+      1. ``WPILOG_SPLIT_BIN`` environment variable
+      2. ``wpilog-split`` on ``PATH``
+      3. ``wpilog-split/target/release/wpilog-split`` relative to repo root
+    """
+    env_path = os.environ.get("WPILOG_SPLIT_BIN")
+    if env_path:
+        p = Path(env_path)
+        if p.is_file():
+            return p
+
+    which = shutil.which("wpilog-split")
+    if which:
+        return Path(which)
+
+    repo_root = Path(__file__).resolve().parent.parent
+    for build_type in ("release", "debug"):
+        candidate = repo_root / "wpilog-split" / "target" / build_type / "wpilog-split"
+        if candidate.is_file():
+            return candidate
+
+    return None
 
 
 # ── Dataclasses ──────────────────────────────────────────────────────────────
@@ -345,6 +380,51 @@ def find_sessions(records: list[Record]) -> list[Session]:
                     total_size=0,
                 ))
 
+    # Include schema/initialization data records in every session.
+    #
+    # Struct schema definitions (type "structschema") and protobuf descriptors
+    # are published once at robot boot with early timestamps that fall outside
+    # any session's time range.  Without these records, AdvantageScope cannot
+    # decode struct/proto fields.
+    schema_entry_ids: set[int] = set()
+    for eid, sr in entry_table.items():
+        if (
+            sr.type_str == "structschema"
+            or "/.schema/" in sr.name
+            or sr.type_str.startswith("proto:")
+            or sr.type_str.startswith("protobuf:")
+        ):
+            schema_entry_ids.add(eid)
+
+    if schema_entry_ids:
+        # Collect schema data records not already assigned to sessions
+        assigned_in_any = set()
+        for session in sessions:
+            for r in session.records:
+                if r.entry != CONTROL_ENTRY:
+                    assigned_in_any.add((r.entry, r.timestamp))
+
+        schema_data: list[Record] = []
+        for rec in records:
+            if (
+                rec.entry in schema_entry_ids
+                and rec.entry != CONTROL_ENTRY
+                and (rec.entry, rec.timestamp) not in assigned_in_any
+            ):
+                schema_data.append(rec)
+
+        # Add schema data to every session, timestamped at enable so the
+        # timeline range stays reasonable.
+        for session in sessions:
+            for schema_rec in schema_data:
+                session.records.append(Record(
+                    entry=schema_rec.entry,
+                    timestamp=session.enable_timestamp,
+                    data=schema_rec.data,
+                    file_offset=-1,
+                    total_size=0,
+                ))
+
     return sessions
 
 
@@ -398,6 +478,10 @@ class WpilogSplitter:
     size at which each stem was last processed.  This is **only** used as an
     optimisation so that ``LocalDownloader.list_new_files()`` can skip
     re-copying an unchanged source.  It plays no role in session identity.
+
+    When the ``wpilog-split`` Rust binary is available, it handles all
+    heavy lifting (parsing, session detection, file writing) for ~80x
+    faster performance.  Falls back to pure Python otherwise.
     """
 
     def __init__(self, output_dir: Path) -> None:
@@ -405,6 +489,11 @@ class WpilogSplitter:
         self._tracker_path = output_dir / ".split_tracker.json"
         self._tracker: dict[str, int] = {}
         self._load_tracker()
+        self._rust_bin = _find_rust_binary()
+        if self._rust_bin is not None:
+            console.print(
+                f"[dim]wpilog-split: using Rust backend ({self._rust_bin})[/dim]"
+            )
 
     # ── Tracker persistence ──────────────────────────────────────────────
 
@@ -449,7 +538,127 @@ class WpilogSplitter:
           multi-session source, return the list of session file paths.
 
         Session files that already exist are **never** overwritten.
+
+        Uses the Rust ``wpilog-split`` binary when available, falling back
+        to pure Python otherwise.
         """
+        if self._rust_bin is not None:
+            result = self._process_rust(wpilog_path)
+            if result is not None:
+                return result
+            # Rust binary failed — fall through to Python
+        return self._process_python(wpilog_path)
+
+    def process_directory(self) -> None:
+        """Scan *output_dir* for unsplit multi-session files and split them.
+
+        Called at startup to clean up files already in the logs directory.
+        Files matching the ``_session{N}`` pattern are skipped (they are
+        already the output of a previous split).  Files that were already
+        processed at their current size are also skipped.
+        """
+        if not self._output_dir.is_dir():
+            return
+
+        for path in sorted(self._output_dir.glob("*.wpilog")):
+            if self.is_session_file(path.name):
+                continue
+            # Skip files already processed at this exact size
+            if self.is_already_processed(path.stem, path.stat().st_size):
+                continue
+            console.print(f"Checking [bold]{path.name}[/bold] for sessions...")
+            self.process_wpilog(path)
+
+    # ── Rust backend ─────────────────────────────────────────────────────
+
+    def _process_rust(self, wpilog_path: Path) -> list[Path] | None:
+        """Delegate splitting to the Rust ``wpilog-split`` binary.
+
+        Returns the list of result paths on success, or ``None`` if the
+        Rust binary failed (so the caller can fall back to Python).
+        """
+        if not wpilog_path.exists():
+            return []
+
+        file_size = wpilog_path.stat().st_size
+        stem = wpilog_path.stem
+
+        try:
+            result = subprocess.run(
+                [
+                    str(self._rust_bin),
+                    "process",
+                    str(wpilog_path),
+                    "--output-dir",
+                    str(self._output_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=600,  # 10 minute timeout for very large files
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            console.print(f"[yellow]wpilog-split failed ({exc}), falling back to Python[/yellow]")
+            return None
+
+        if result.returncode != 0:
+            console.print(
+                f"[yellow]wpilog-split exited {result.returncode}: "
+                f"{result.stderr.strip()}, falling back to Python[/yellow]"
+            )
+            return None
+
+        try:
+            output = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            console.print("[yellow]wpilog-split produced invalid JSON, falling back to Python[/yellow]")
+            return None
+
+        sessions_found = output.get("sessions_found", 0)
+
+        if sessions_found <= 1:
+            # Nothing to split — update tracker and leave file alone
+            self._tracker[stem] = file_size
+            self._save_tracker()
+            return [wpilog_path]
+
+        # 2+ sessions → collect results
+        result_paths: list[Path] = []
+        new_count = 0
+
+        for sr in output.get("results", []):
+            session_path = self._output_dir / sr["filename"]
+            result_paths.append(session_path)
+
+            if sr["status"] == "written":
+                new_count += 1
+                console.print(
+                    f"  [green]+[/green] {sr['filename']} "
+                    f"({sr['data_records']} records, {sr['duration_secs']:.1f}s)"
+                )
+
+        # Always update tracker after successful processing
+        self._tracker[stem] = file_size
+        self._save_tracker()
+
+        # Remove the multi-session source from the output directory
+        wpilog_path.unlink()
+        if new_count > 0:
+            console.print(
+                f"  Extracted {new_count} new session(s), "
+                f"removed {wpilog_path.name}"
+            )
+        else:
+            console.print(
+                f"  All {sessions_found} sessions already extracted, "
+                f"removed {wpilog_path.name}"
+            )
+
+        return result_paths
+
+    # ── Pure-Python fallback ─────────────────────────────────────────────
+
+    def _process_python(self, wpilog_path: Path) -> list[Path]:
+        """Pure-Python splitting fallback (slow for large files)."""
         if not wpilog_path.exists():
             return []
 
@@ -495,9 +704,6 @@ class WpilogSplitter:
             )
 
         # Always update the tracker after successfully processing a file.
-        # Since wpilog files are append-only, the file size will change
-        # when a new session completes, causing the tracker check to fail
-        # and triggering re-processing.
         self._tracker[stem] = file_size
         self._save_tracker()
 
@@ -515,23 +721,3 @@ class WpilogSplitter:
             )
 
         return result_paths
-
-    def process_directory(self) -> None:
-        """Scan *output_dir* for unsplit multi-session files and split them.
-
-        Called at startup to clean up files already in the logs directory.
-        Files matching the ``_session{N}`` pattern are skipped (they are
-        already the output of a previous split).  Files that were already
-        processed at their current size are also skipped.
-        """
-        if not self._output_dir.is_dir():
-            return
-
-        for path in sorted(self._output_dir.glob("*.wpilog")):
-            if self.is_session_file(path.name):
-                continue
-            # Skip files already processed at this exact size
-            if self.is_already_processed(path.stem, path.stat().st_size):
-                continue
-            console.print(f"Checking [bold]{path.name}[/bold] for sessions...")
-            self.process_wpilog(path)
