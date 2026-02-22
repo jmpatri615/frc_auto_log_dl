@@ -46,9 +46,9 @@ class RobotStateMonitor:
             self._on_value_event,
         )
 
-        # Listen for connection changes
+        # Listen for connection changes (use prefix-based overload)
         self._conn_listener_handle = self._inst.addListener(
-            self._inst,
+            [""],
             ntcore.EventFlags.kConnection,
             self._on_connection_event,
         )
@@ -87,7 +87,7 @@ class RobotStateMonitor:
         value = event.data
         if not hasattr(value, "value"):
             return
-        enabled = bool(value.value)
+        enabled = value.value.getBoolean()
         with self._lock:
             if not self.is_connected():
                 # If we're getting values, we must be connected

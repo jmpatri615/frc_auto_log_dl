@@ -22,12 +22,30 @@ class NetworkTablesConfig:
 
 @dataclass
 class DownloadConfig:
+    mode: str = "sftp"  # "sftp" or "local"
     local_dir: Path = field(default_factory=lambda: Path("./logs"))
     remote_paths: list[str] = field(
         default_factory=lambda: ["/home/lvuser/logs", "/U/logs"]
     )
+    local_source_dir: Path | None = None  # Source directory for local mode (e.g. simulator output)
     file_extensions: list[str] = field(default_factory=lambda: [".wpilog"])
     tracker_file: str = ".downloaded_logs.json"
+
+
+@dataclass
+class HubConfig:
+    proxy_port: int = 5811
+    file_server_port: int = 5812
+    enable_proxy: bool = True
+    enable_file_server: bool = True
+
+
+@dataclass
+class CameraConfig:
+    name: str = "Camera"
+    source: int | str = 0
+    resolution: tuple[int, int] = (1920, 1080)
+    fps: int = 30
 
 
 @dataclass
@@ -36,6 +54,8 @@ class AppConfig:
     roborio: RoborioConfig
     networktables: NetworkTablesConfig = field(default_factory=NetworkTablesConfig)
     download: DownloadConfig = field(default_factory=DownloadConfig)
+    hub: HubConfig = field(default_factory=HubConfig)
+    cameras: list[CameraConfig] = field(default_factory=list)
 
 
 def team_number_to_ip(team_number: int) -> str:
@@ -59,9 +79,21 @@ def load_config(path: Path) -> AppConfig:
         raise ValueError("team_number is required in config.yaml")
     team_number = int(team_number)
 
+    # Extract download mode early (needed for address defaulting)
+    dl_raw = raw.get("download", {}) or {}
+    mode = dl_raw.get("mode", "sftp")
+    if mode not in ("sftp", "local"):
+        raise ValueError(f"download.mode must be 'sftp' or 'local', got '{mode}'")
+
     # Build RoborioConfig
     roborio_raw = raw.get("roborio", {}) or {}
-    address = roborio_raw.get("address") or team_number_to_ip(team_number)
+    explicit_address = roborio_raw.get("address")
+    if explicit_address:
+        address = explicit_address
+    elif mode == "local":
+        address = "localhost"  # Simulator runs on localhost
+    else:
+        address = team_number_to_ip(team_number)
     roborio = RoborioConfig(
         address=address,
         username=roborio_raw.get("username", "lvuser"),
@@ -75,20 +107,51 @@ def load_config(path: Path) -> AppConfig:
         download_delay=float(nt_raw.get("download_delay", 3.0)),
     )
 
-    # Build DownloadConfig
-    dl_raw = raw.get("download", {}) or {}
+    # Build DownloadConfig (dl_raw and mode already extracted above)
+    local_source_raw = dl_raw.get("local_source_dir")
     download = DownloadConfig(
+        mode=mode,
         local_dir=Path(dl_raw.get("local_dir", "./logs")),
         remote_paths=dl_raw.get("remote_paths", ["/home/lvuser/logs", "/U/logs"]),
+        local_source_dir=Path(local_source_raw) if local_source_raw else None,
         file_extensions=dl_raw.get("file_extensions", [".wpilog"]),
         tracker_file=dl_raw.get("tracker_file", ".downloaded_logs.json"),
     )
+
+    # Build HubConfig
+    hub_raw = raw.get("hub", {}) or {}
+    hub = HubConfig(
+        proxy_port=int(hub_raw.get("proxy_port", 5811)),
+        file_server_port=int(hub_raw.get("file_server_port", 5812)),
+        enable_proxy=bool(hub_raw.get("enable_proxy", True)),
+        enable_file_server=bool(hub_raw.get("enable_file_server", True)),
+    )
+
+    # Build CameraConfig list
+    cameras_raw = raw.get("cameras", []) or []
+    cameras = []
+    for cam_raw in cameras_raw:
+        if not isinstance(cam_raw, dict):
+            continue
+        resolution = cam_raw.get("resolution", [1920, 1080])
+        if isinstance(resolution, list) and len(resolution) == 2:
+            resolution = (int(resolution[0]), int(resolution[1]))
+        else:
+            resolution = (1920, 1080)
+        cameras.append(CameraConfig(
+            name=cam_raw.get("name", "Camera"),
+            source=cam_raw.get("source", 0),
+            resolution=resolution,
+            fps=int(cam_raw.get("fps", 30)),
+        ))
 
     return AppConfig(
         team_number=team_number,
         roborio=roborio,
         networktables=networktables,
         download=download,
+        hub=hub,
+        cameras=cameras,
     )
 
 

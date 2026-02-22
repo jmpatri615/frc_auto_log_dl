@@ -14,14 +14,39 @@ networktables:
   download_delay: 3.0
 
 download:
+  # Download mode: "sftp" (from roboRIO) or "local" (from local directory, e.g. simulator)
+  mode: sftp
   # Local directory to save downloaded logs
   local_dir: "./logs"
-  # Remote paths to scan for log files on roboRIO
+  # Remote paths to scan for log files on roboRIO (sftp mode only)
   remote_paths:
     - "/home/lvuser/logs"
     - "/U/logs"
+  # Source directory to watch for new logs (local mode only, e.g. simulator output)
+  # local_source_dir: "/home/user/2026-Robot/logs"
   # File extensions to download (empty = all files)
   file_extensions:
     - ".wpilog"
   # File to track already-downloaded files
   tracker_file: ".downloaded_logs.json"
+
+hub:
+  # NT4 proxy server port for client AdvantageScope connections
+  proxy_port: 5811
+  # HTTP file server port for remote log/video access
+  file_server_port: 5812
+  # Enable NT4 proxy for multi-client access
+  enable_proxy: true
+  # Enable HTTP file serving
+  enable_file_server: true
+
+cameras:
+  # Uncomment and configure cameras for match recording
+  # - name: DriverCam
+  #   source: 0              # USB camera index
+  #   resolution: [1920, 1080]
+  #   fps: 30
+  # - name: PitCam
+  #   source: "rtsp://10.17.56.100/stream"  # IP camera URL
+  #   resolution: [1280, 720]
+  #   fps: 15

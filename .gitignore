@@ -16,6 +16,9 @@ logs/
 # Download tracker state
 .downloaded_logs.json
 
+# NetworkTables runtime state
+networktables.json
+
 # IDE
 .idea/
 .vscode/

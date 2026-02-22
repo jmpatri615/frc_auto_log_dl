@@ -1,0 +1,22 @@
+team_number: 1756
+
+roborio:
+  address: null  # defaults to localhost in local mode
+
+networktables:
+  enabled_key: "/Robot/Enabled"
+  download_delay: 3.0
+
+download:
+  mode: local
+  local_dir: "./logs"
+  local_source_dir: "/home/jmpatri1/repos/2026-Robot_superlogger/logs"
+  file_extensions:
+    - ".wpilog"
+  tracker_file: ".downloaded_logs.json"
+
+hub:
+  proxy_port: 5811
+  file_server_port: 5812
+  enable_proxy: true
+  enable_file_server: true

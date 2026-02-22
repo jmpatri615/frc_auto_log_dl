@@ -12,6 +12,7 @@ dependencies = [
     "paramiko",
     "pyyaml",
     "rich",
+    "opencv-python",
 ]
 
 [project.scripts]
