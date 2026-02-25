@@ -43,8 +43,8 @@ class RemoteFile:
 class LogDownloader:
     """SFTP client for downloading log files from the roboRIO."""
 
-    MAX_RETRIES = 3
-    RETRY_DELAY = 2.0
+    MAX_RETRIES = 5
+    RETRY_DELAY = 1.0  # initial delay; doubles each retry (exponential backoff)
 
     def __init__(
         self,
@@ -75,6 +75,10 @@ class LogDownloader:
             timeout=5.0,
         )
         self._sftp = self._client.open_sftp()
+        # Set a channel timeout so individual SFTP operations don't hang forever
+        channel = self._sftp.get_channel()
+        if channel is not None:
+            channel.settimeout(30.0)
 
     def disconnect(self) -> None:
         """Close the SFTP session."""
@@ -271,6 +275,22 @@ class LogDownloader:
                         ),
                     )
                     progress.update(task_id, completed=remote_file.size)
+
+                    # Verify the local file matches the expected size
+                    local_size = local_path.stat().st_size
+                    if local_size != remote_file.size:
+                        local_path.unlink()
+                        raise IOError(
+                            f"Size mismatch for {remote_file.filename}: "
+                            f"expected {remote_file.size}, got {local_size}"
+                        )
+
+                    # Remove from roboRIO first — if this fails, we still have
+                    # the local copy and can re-download next time.
+                    self._sftp.remove(remote_file.full_path)
+
+                    # Only mark as downloaded after both download and deletion
+                    # succeeded so a crash won't leave orphaned tracker entries.
                     if not ignore_tracker:
                         self._tracker.mark_downloaded(
                             remote_file.remote_path,
@@ -278,8 +298,6 @@ class LogDownloader:
                             remote_file.size,
                         )
                     downloaded.append(local_path)
-                    # Remove the file from the roboRIO after successful download
-                    self._sftp.remove(remote_file.full_path)
                 except Exception:
                     # Clean up partial download
                     if local_path.exists():
@@ -300,23 +318,26 @@ class LogDownloader:
 
         Returns the list of files that were successfully deleted.
         """
+        if self._sftp is None:
+            raise RuntimeError("Not connected — call connect() first")
         files = self.list_remote_files()
         deleted: list[RemoteFile] = []
         for f in files:
-            assert self._sftp is not None
             self._sftp.remove(f.full_path)
             deleted.append(f)
         return deleted
 
     def connect_with_retry(self) -> bool:
-        """Attempt to connect with retries. Returns True on success."""
+        """Attempt to connect with exponential backoff. Returns True on success."""
+        delay = self.RETRY_DELAY
         for attempt in range(1, self.MAX_RETRIES + 1):
             try:
                 self.connect()
                 return True
             except Exception:
                 if attempt < self.MAX_RETRIES:
-                    time.sleep(self.RETRY_DELAY)
+                    time.sleep(delay)
+                    delay = min(delay * 2, 30.0)
         return False
 
     def __enter__(self) -> LogDownloader:

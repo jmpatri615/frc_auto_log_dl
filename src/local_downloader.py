@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import tempfile
 import time
 from collections.abc import Generator
 from dataclasses import dataclass
@@ -127,11 +128,16 @@ class LocalDownloader:
                     tree_prefix=tree_prefix,
                 )
 
+                tmp_path: Path | None = None
                 try:
-                    # Copy with progress via chunked read/write
+                    # Atomic copy: write to temp file then rename
                     copied = 0
                     chunk_size = 256 * 1024  # 256 KB
-                    with open(src_path, "rb") as src, open(dst_path, "wb") as dst:
+                    fd, tmp_name = tempfile.mkstemp(
+                        dir=self._local_dir, suffix=".tmp"
+                    )
+                    tmp_path = Path(tmp_name)
+                    with open(src_path, "rb") as src, open(fd, "wb") as dst:
                         while True:
                             chunk = src.read(chunk_size)
                             if not chunk:
@@ -141,6 +147,8 @@ class LocalDownloader:
                             progress.update(task_id, completed=copied)
 
                     progress.update(task_id, completed=local_file.size)
+                    tmp_path.replace(dst_path)
+                    tmp_path = None  # rename succeeded; nothing to clean up
                     if not ignore_tracker:
                         self._tracker.mark_downloaded(
                             local_file.source_dir,
@@ -149,9 +157,9 @@ class LocalDownloader:
                         )
                     downloaded.append(dst_path)
                 except Exception:
-                    # Clean up partial copy
-                    if dst_path.exists():
-                        dst_path.unlink()
+                    # Clean up temp file on failure
+                    if tmp_path is not None and tmp_path.exists():
+                        tmp_path.unlink()
                     raise
 
         return downloaded

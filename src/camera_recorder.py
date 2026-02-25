@@ -186,6 +186,8 @@ class CameraRecorder:
 
         Runs in a dedicated daemon thread per camera.
         """
+        if cam.fps <= 0:
+            return
         frame_interval = 1.0 / cam.fps
 
         while not stop_event.is_set():
@@ -213,17 +215,24 @@ class CameraRecorder:
                 stop_event.wait(timeout=sleep_time)
 
     def _write_sync_file(self, state: _CameraState) -> None:
-        """Write the .sync.json sidecar file for a completed recording."""
+        """Write the .sync.json sidecar file for a completed recording.
+
+        Must be called while self._lock is held (from stop_recording).
+        """
         sync_path = state.video_path.parent / (state.video_path.name + ".sync.json")
         width, height = state.config.resolution
+
+        # These are safe to read because the caller holds self._lock.
+        robot_ts = self._robot_timestamp_us
+        wall_start = self._wall_clock_start
 
         sync_data = {
             "camera": state.config.name,
             "video_file": state.video_path.name,
             "fps": state.config.fps,
-            "robot_timestamp_us": self._robot_timestamp_us,
+            "robot_timestamp_us": robot_ts,
             "wall_clock_start": (
-                self._wall_clock_start.isoformat() if self._wall_clock_start else None
+                wall_start.isoformat() if wall_start else None
             ),
             "resolution": [width, height],
         }

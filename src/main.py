@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import signal
 import sys
 import threading
 import time
@@ -7,11 +8,11 @@ from pathlib import Path
 
 from rich.console import Console
 
-from .config import AppConfig, CameraConfig, load_config, parse_args
+from .config import AppConfig, load_config, parse_args
 from .download_tracker import DownloadTracker
 from .local_downloader import LocalDownloader
 from .nt_monitor import RobotState, RobotStateMonitor
-from .sftp_downloader import FileChange, LogDownloader
+from .sftp_downloader import FileChange, LogDownloader, RemoteFile
 from .wpilog_splitter import WpilogSplitter
 
 console = Console()
@@ -56,6 +57,35 @@ def _split_downloaded(
             continue
         console.print(f"Splitting [bold]{path.name}[/bold] into sessions...")
         splitter.process_wpilog(path)
+
+
+def _filter_sftp_files(
+    files: list[RemoteFile],
+    idle_suffix: str,
+    downloader: LogDownloader | None = None,
+) -> list[RemoteFile]:
+    """Filter out empty and idle files, optionally deleting idle files from roboRIO.
+
+    Returns the remaining files to download.
+    """
+    # Skip 0-byte files
+    empty = [f for f in files if f.size == 0]
+    files = [f for f in files if f.size > 0]
+    for f in empty:
+        console.print(f"[yellow]Skipping 0-byte file: {f.filename}[/yellow]")
+
+    # Skip idle-period log files
+    idle = [f for f in files if _is_idle_file(f.filename, idle_suffix)]
+    files = [f for f in files if not _is_idle_file(f.filename, idle_suffix)]
+    if idle:
+        console.print(
+            f"[dim]Skipping {len(idle)} idle log file(s)"
+            + (", deleting from roboRIO[/dim]" if downloader else "[/dim]")
+        )
+        if downloader:
+            downloader.delete_files(idle)
+
+    return files
 
 
 # ── Download orchestration ───────────────────────────────────────────────────
@@ -161,24 +191,7 @@ def _do_download_sftp(
         else:
             files = downloader.list_new_files()
 
-        # Skip 0-byte files (log not yet flushed or empty enable/disable cycle)
-        empty = [f for f in files if f.size == 0]
-        files = [f for f in files if f.size > 0]
-        for f in empty:
-            console.print(
-                f"[yellow]Skipping 0-byte file: {f.filename}[/yellow]"
-            )
-
-        # Skip idle-period log files and delete them from the roboRIO
-        idle_suffix = config.download.idle_suffix
-        idle = [f for f in files if _is_idle_file(f.filename, idle_suffix)]
-        files = [f for f in files if not _is_idle_file(f.filename, idle_suffix)]
-        if idle:
-            console.print(
-                f"[dim]Skipping {len(idle)} idle log file(s), "
-                f"deleting from roboRIO[/dim]"
-            )
-            downloader.delete_files(idle)
+        files = _filter_sftp_files(files, config.download.idle_suffix, downloader)
 
         if not files:
             console.print("[dim]No new log files found[/dim]")
@@ -249,21 +262,7 @@ def _do_debug_download(
 
         # Download (skip wait_for_stable_sizes — we already watched)
         files = downloader.list_new_files()
-        empty = [f for f in files if f.size == 0]
-        files = [f for f in files if f.size > 0]
-        for f in empty:
-            console.print(f"[yellow]Skipping 0-byte file: {f.filename}[/yellow]")
-
-        # Skip idle-period log files and delete them from the roboRIO
-        idle_suffix = config.download.idle_suffix
-        idle = [f for f in files if _is_idle_file(f.filename, idle_suffix)]
-        files = [f for f in files if not _is_idle_file(f.filename, idle_suffix)]
-        if idle:
-            console.print(
-                f"[dim]Skipping {len(idle)} idle log file(s), "
-                f"deleting from roboRIO[/dim]"
-            )
-            downloader.delete_files(idle)
+        files = _filter_sftp_files(files, config.download.idle_suffix, downloader)
 
         if not files:
             console.print("[dim]No new log files found[/dim]")
@@ -526,10 +525,10 @@ def run_monitor(
     # Camera Recorder
     if config.cameras:
         try:
+            from .camera_recorder import CameraConfig as RecorderCameraConfig
             from .camera_recorder import CameraRecorder
-            from .camera_recorder import CameraConfig as CamCfg
             cam_configs = [
-                CamCfg(
+                RecorderCameraConfig(
                     name=cam.name,
                     source=cam.source,
                     resolution=cam.resolution,
@@ -583,14 +582,22 @@ def run_monitor(
         console.print(f"[{timestamp}] Connecting to roboRIO...")
     monitor.start()
 
+    # Graceful shutdown on SIGTERM (e.g. from systemd) in addition to Ctrl+C
+    shutdown_event = threading.Event()
+
+    def _signal_shutdown(signum: int, frame: object) -> None:
+        shutdown_event.set()
+
+    signal.signal(signal.SIGTERM, _signal_shutdown)
+
     try:
-        while True:
+        while not shutdown_event.is_set():
             # Poll proxy if active
             if proxy is not None:
                 try:
                     proxy.poll()
-                except Exception:
-                    pass
+                except Exception as e:
+                    console.print(f"[red]NT4 Proxy error: {e}[/red]")
 
             # Wait for a disable event or periodic check
             triggered = download_event.wait(timeout=0.02)  # 20ms for proxy polling
@@ -628,8 +635,9 @@ def run_monitor(
             timestamp = time.strftime("%H:%M:%S")
             console.print(f"[{timestamp}] Monitoring for next enable/disable cycle...")
     except KeyboardInterrupt:
-        console.print("\n[dim]Shutting down...[/dim]")
+        pass
     finally:
+        console.print("\n[dim]Shutting down...[/dim]")
         monitor.stop()
         if proxy is not None:
             proxy.stop()

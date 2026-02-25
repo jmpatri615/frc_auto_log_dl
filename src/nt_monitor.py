@@ -31,27 +31,34 @@ class RobotStateMonitor:
         self._conn_listener_handle: int | None = None
 
     def start(self) -> None:
-        """Start the NT4 client and begin monitoring."""
-        self._inst.startClient4("logDownloader")
-        self._inst.setServer(self._address)
+        """Start the NT4 client and begin monitoring.
 
-        # Subscribe to the enabled key
-        topic = self._inst.getBooleanTopic(self._enabled_key)
-        self._subscriber = topic.subscribe(False)
+        Raises RuntimeError if the NT4 client cannot be initialised.
+        """
+        try:
+            self._inst.startClient4("logDownloader")
+            self._inst.setServer(self._address)
 
-        # Listen for value changes
-        self._listener_handle = self._inst.addListener(
-            self._subscriber,
-            ntcore.EventFlags.kValueAll,
-            self._on_value_event,
-        )
+            # Subscribe to the enabled key
+            topic = self._inst.getBooleanTopic(self._enabled_key)
+            self._subscriber = topic.subscribe(False)
 
-        # Listen for connection changes (use prefix-based overload)
-        self._conn_listener_handle = self._inst.addListener(
-            [""],
-            ntcore.EventFlags.kConnection,
-            self._on_connection_event,
-        )
+            # Listen for value changes
+            self._listener_handle = self._inst.addListener(
+                self._subscriber,
+                ntcore.EventFlags.kValueAll,
+                self._on_value_event,
+            )
+
+            # Listen for connection changes (use prefix-based overload)
+            self._conn_listener_handle = self._inst.addListener(
+                [""],
+                ntcore.EventFlags.kConnection,
+                self._on_connection_event,
+            )
+        except Exception as e:
+            self.stop()
+            raise RuntimeError(f"Failed to start NT4 monitor: {e}") from e
 
     def stop(self) -> None:
         """Stop monitoring and clean up."""
@@ -101,19 +108,37 @@ class RobotStateMonitor:
                 self._transition(RobotState.CONNECTED_DISABLED)
 
     def _transition(self, new_state: RobotState) -> None:
-        """Handle a state transition, firing callbacks as needed."""
+        """Handle a state transition, firing callbacks as needed.
+
+        Must be called with self._lock held.  Callbacks are invoked after
+        releasing the lock to avoid potential deadlocks.
+        """
         old_state = self._state
         if old_state == new_state:
             return
         self._state = new_state
 
-        for cb in self._on_state_change_callbacks:
-            cb(new_state)
+        # Snapshot callback lists while holding the lock, then release
+        # the lock before invoking them to avoid holding it during
+        # potentially long-running user code.
+        state_cbs = list(self._on_state_change_callbacks)
+        fire_disabled = (
+            old_state == RobotState.CONNECTED_ENABLED
+            and new_state == RobotState.CONNECTED_DISABLED
+        )
+        disabled_cbs = list(self._on_disabled_callbacks) if fire_disabled else []
 
-        # Fire on_disabled only for enabled → disabled
-        if old_state == RobotState.CONNECTED_ENABLED and new_state == RobotState.CONNECTED_DISABLED:
-            for cb in self._on_disabled_callbacks:
+        # Release lock (caller's `with self._lock` will release at scope end,
+        # so we explicitly release here and re-acquire to keep the context
+        # manager contract).  Instead, we just call outside below.
+        self._lock.release()
+        try:
+            for cb in state_cbs:
+                cb(new_state)
+            for cb in disabled_cbs:
                 cb()
+        finally:
+            self._lock.acquire()
 
     def is_connected(self) -> bool:
         """Whether the NT client is connected to the roboRIO."""

@@ -195,16 +195,16 @@ class NT4Proxy:
             if value_data is None:
                 continue
 
-            resolved = self._resolve_topic(
-                self._robot_inst,
-                self._robot_topic_cache,
-                value_data.topic,
-            )
-            if resolved is None:
-                continue
-            name, type_str = resolved
-
             with self._lock:
+                resolved = self._resolve_topic(
+                    self._robot_inst,
+                    self._robot_topic_cache,
+                    value_data.topic,
+                )
+                if resolved is None:
+                    continue
+                name, type_str = resolved
+
                 is_new = name not in self._mirrored_pubs
                 pub = self._get_or_create_publisher(
                     self._server_inst, self._mirrored_pubs, name, type_str
@@ -226,19 +226,19 @@ class NT4Proxy:
             if value_data is None:
                 continue
 
-            resolved = self._resolve_topic(
-                self._server_inst,
-                self._server_topic_cache,
-                value_data.topic,
-            )
-            if resolved is None:
-                continue
-            name, type_str = resolved
-
-            if not name.startswith(_CONFIG_PREFIX):
-                continue
-
             with self._lock:
+                resolved = self._resolve_topic(
+                    self._server_inst,
+                    self._server_topic_cache,
+                    value_data.topic,
+                )
+                if resolved is None:
+                    continue
+                name, type_str = resolved
+
+                if not name.startswith(_CONFIG_PREFIX):
+                    continue
+
                 is_new = name not in self._config_fwd_pubs
                 pub = self._get_or_create_publisher(
                     self._robot_inst, self._config_fwd_pubs, name, type_str

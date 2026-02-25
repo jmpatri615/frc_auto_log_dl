@@ -12,8 +12,10 @@ dependencies = [
     "paramiko",
     "pyyaml",
     "rich",
-    "opencv-python",
 ]
+
+[project.optional-dependencies]
+camera = ["opencv-python"]
 
 [project.scripts]
 logdownloader = "src.main:main"

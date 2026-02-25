@@ -81,6 +81,8 @@ def load_config(path: Path) -> AppConfig:
     if team_number is None:
         raise ValueError("team_number is required in config.yaml")
     team_number = int(team_number)
+    if team_number < 1 or team_number > 99999:
+        raise ValueError(f"team_number must be between 1 and 99999, got {team_number}")
 
     # Extract download mode early (needed for address defaulting)
     dl_raw = raw.get("download", {}) or {}
@@ -105,9 +107,12 @@ def load_config(path: Path) -> AppConfig:
 
     # Build NetworkTablesConfig
     nt_raw = raw.get("networktables", {}) or {}
+    download_delay = float(nt_raw.get("download_delay", 3.0))
+    if download_delay < 0:
+        raise ValueError(f"networktables.download_delay must be non-negative, got {download_delay}")
     networktables = NetworkTablesConfig(
         enabled_key=nt_raw.get("enabled_key", "/Robot/Enabled"),
-        download_delay=float(nt_raw.get("download_delay", 3.0)),
+        download_delay=download_delay,
     )
 
     # Build DownloadConfig (dl_raw and mode already extracted above)
@@ -118,17 +123,22 @@ def load_config(path: Path) -> AppConfig:
         remote_paths=dl_raw.get("remote_paths", ["/home/lvuser/logs", "/U/logs"]),
         local_source_dir=Path(local_source_raw) if local_source_raw else None,
         file_extensions=dl_raw.get("file_extensions", [".wpilog"]),
-        idle_suffix=dl_raw.get("idle_suffix", "-disabled"),
+        idle_suffix=dl_raw.get("idle_suffix", "-disabled") or "",
         tracker_file=dl_raw.get("tracker_file", ".downloaded_logs.json"),
-        stable_wait_interval=float(dl_raw.get("stable_wait_interval", 1.0)),
-        stable_wait_timeout=float(dl_raw.get("stable_wait_timeout", 15.0)),
+        stable_wait_interval=max(0.1, float(dl_raw.get("stable_wait_interval", 1.0))),
+        stable_wait_timeout=max(0.0, float(dl_raw.get("stable_wait_timeout", 15.0))),
     )
 
     # Build HubConfig
     hub_raw = raw.get("hub", {}) or {}
+    proxy_port = int(hub_raw.get("proxy_port", 5811))
+    file_server_port = int(hub_raw.get("file_server_port", 5812))
+    for name, port in [("proxy_port", proxy_port), ("file_server_port", file_server_port)]:
+        if port < 1 or port > 65535:
+            raise ValueError(f"hub.{name} must be between 1 and 65535, got {port}")
     hub = HubConfig(
-        proxy_port=int(hub_raw.get("proxy_port", 5811)),
-        file_server_port=int(hub_raw.get("file_server_port", 5812)),
+        proxy_port=proxy_port,
+        file_server_port=file_server_port,
         enable_proxy=bool(hub_raw.get("enable_proxy", True)),
         enable_file_server=bool(hub_raw.get("enable_file_server", True)),
     )
@@ -144,11 +154,14 @@ def load_config(path: Path) -> AppConfig:
             resolution = (int(resolution[0]), int(resolution[1]))
         else:
             resolution = (1920, 1080)
+        fps = int(cam_raw.get("fps", 30))
+        if fps <= 0:
+            raise ValueError(f"cameras[].fps must be positive, got {fps}")
         cameras.append(CameraConfig(
             name=cam_raw.get("name", "Camera"),
             source=cam_raw.get("source", 0),
             resolution=resolution,
-            fps=int(cam_raw.get("fps", 30)),
+            fps=fps,
         ))
 
     return AppConfig(

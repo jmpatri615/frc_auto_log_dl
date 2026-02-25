@@ -7,6 +7,9 @@ from pathlib import Path
 from urllib.parse import unquote
 
 
+_CHUNK_SIZE = 256 * 1024  # 256 KB
+
+
 class LogFileHandler(BaseHTTPRequestHandler):
     """HTTP request handler for serving log files."""
 
@@ -68,7 +71,7 @@ class LogFileHandler(BaseHTTPRequestHandler):
 
         with open(filepath, "rb") as f:
             while True:
-                chunk = f.read(65536)
+                chunk = f.read(_CHUNK_SIZE)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
@@ -126,7 +129,7 @@ class LogFileServer:
             name="LogFileServer",
         )
         self._thread.start()
-        print(f"[file_server] Serving {self._directory} on port {self._port}")
+        # Startup message printed by caller (main.py) via rich console
 
     def stop(self) -> None:
         """Stop the HTTP server."""
