@@ -11,10 +11,26 @@ from .config import AppConfig, CameraConfig, load_config, parse_args
 from .download_tracker import DownloadTracker
 from .local_downloader import LocalDownloader
 from .nt_monitor import RobotState, RobotStateMonitor
-from .sftp_downloader import LogDownloader
+from .sftp_downloader import FileChange, LogDownloader
 from .wpilog_splitter import WpilogSplitter
 
 console = Console()
+
+
+def _is_idle_file(filename: str, idle_suffix: str) -> bool:
+    """Return True if the filename stem ends with the idle suffix.
+
+    Handles WPILib multi-part log files (e.g. ``name-disabled.3.wpilog``)
+    by stripping the numeric part suffix before checking.
+    """
+    if not idle_suffix:
+        return False
+    stem = Path(filename).stem
+    # Strip WPILib multi-part suffix (.2, .3, etc.)
+    base, _, part = stem.rpartition(".")
+    if base and part.isdigit():
+        stem = base
+    return stem.endswith(idle_suffix)
 
 
 def format_size(size_bytes: int) -> str:
@@ -83,6 +99,13 @@ def _do_download_local(
     else:
         files = downloader.list_new_files()
 
+    # Skip idle-period log files
+    idle_suffix = config.download.idle_suffix
+    idle = [f for f in files if _is_idle_file(f.filename, idle_suffix)]
+    files = [f for f in files if not _is_idle_file(f.filename, idle_suffix)]
+    if idle:
+        console.print(f"[dim]Skipping {len(idle)} idle log file(s)[/dim]")
+
     if not files:
         console.print("[dim]No new log files found[/dim]")
         return
@@ -120,10 +143,42 @@ def _do_download_sftp(
         return
 
     try:
+        # Wait for file sizes to stabilise (ensures WPILib has flushed to disk)
+        idle_suffix = config.download.idle_suffix
+        stable = downloader.wait_for_stable_sizes(
+            poll_interval=config.download.stable_wait_interval,
+            timeout=config.download.stable_wait_timeout,
+            ignore_suffixes=[idle_suffix] if idle_suffix else None,
+        )
+        if not stable:
+            console.print(
+                "[yellow]Warning: file sizes did not stabilise within "
+                f"{config.download.stable_wait_timeout:.0f}s — downloading anyway[/yellow]"
+            )
+
         if ignore_tracker:
             files = downloader.list_remote_files()
         else:
             files = downloader.list_new_files()
+
+        # Skip 0-byte files (log not yet flushed or empty enable/disable cycle)
+        empty = [f for f in files if f.size == 0]
+        files = [f for f in files if f.size > 0]
+        for f in empty:
+            console.print(
+                f"[yellow]Skipping 0-byte file: {f.filename}[/yellow]"
+            )
+
+        # Skip idle-period log files and delete them from the roboRIO
+        idle_suffix = config.download.idle_suffix
+        idle = [f for f in files if _is_idle_file(f.filename, idle_suffix)]
+        files = [f for f in files if not _is_idle_file(f.filename, idle_suffix)]
+        if idle:
+            console.print(
+                f"[dim]Skipping {len(idle)} idle log file(s), "
+                f"deleting from roboRIO[/dim]"
+            )
+            downloader.delete_files(idle)
 
         if not files:
             console.print("[dim]No new log files found[/dim]")
@@ -139,6 +194,194 @@ def _do_download_sftp(
         )
 
         _split_downloaded(downloaded, splitter)
+    finally:
+        downloader.disconnect()
+
+
+# ── Debug monitoring download ────────────────────────────────────────────────
+
+def _format_change(change: FileChange) -> str:
+    """Format a FileChange into a human-readable debug line."""
+    ts = time.strftime("%H:%M:%S")
+    ms = f"{time.time() % 1:.3f}"[1:]  # .xxx
+    prefix = f"[{ts}{ms}] DEBUG  {change.event:<8s} {change.filename}"
+
+    if change.event == "NEW":
+        return f"{prefix}  {format_size(change.new_size or 0)}"
+    elif change.event in ("GREW", "SHRUNK"):
+        old = format_size(change.old_size or 0)
+        new = format_size(change.new_size or 0)
+        mtime_str = ""
+        if change.mtime is not None:
+            mtime_str = f"  (mtime {time.strftime('%H:%M:%S', time.localtime(change.mtime))})"
+        return f"{prefix}  {old} → {new}{mtime_str}"
+    elif change.event == "DELETED":
+        return f"{prefix}  {format_size(change.old_size or 0)} → deleted"
+    return prefix
+
+
+def _do_debug_download(
+    config: AppConfig,
+    tracker: DownloadTracker,
+    splitter: WpilogSplitter,
+) -> None:
+    """Debug mode: monitor remote files for 10s then download, skipping stability wait."""
+    downloader = LogDownloader(
+        roborio=config.roborio,
+        remote_paths=config.download.remote_paths,
+        file_extensions=config.download.file_extensions,
+        local_dir=config.download.local_dir,
+        tracker=tracker,
+    )
+
+    if not downloader.connect_with_retry():
+        console.print("[red]Failed to connect via SFTP after retries[/red]")
+        return
+
+    try:
+        # Monitor remote files for 10 seconds
+        for change in downloader.monitor_changes(duration=10.0, poll_interval=0.5):
+            console.print(_format_change(change))
+
+        ts = time.strftime("%H:%M:%S")
+        ms = f"{time.time() % 1:.3f}"[1:]
+        console.print(f"[{ts}{ms}] DEBUG  --- 10s monitoring complete ---")
+
+        # Download (skip wait_for_stable_sizes — we already watched)
+        files = downloader.list_new_files()
+        empty = [f for f in files if f.size == 0]
+        files = [f for f in files if f.size > 0]
+        for f in empty:
+            console.print(f"[yellow]Skipping 0-byte file: {f.filename}[/yellow]")
+
+        # Skip idle-period log files and delete them from the roboRIO
+        idle_suffix = config.download.idle_suffix
+        idle = [f for f in files if _is_idle_file(f.filename, idle_suffix)]
+        files = [f for f in files if not _is_idle_file(f.filename, idle_suffix)]
+        if idle:
+            console.print(
+                f"[dim]Skipping {len(idle)} idle log file(s), "
+                f"deleting from roboRIO[/dim]"
+            )
+            downloader.delete_files(idle)
+
+        if not files:
+            console.print("[dim]No new log files found[/dim]")
+            return
+
+        console.print(f"Downloading {len(files)} log file(s)...")
+        downloaded = downloader.download_files(files)
+
+        total_size = sum(f.size for f in files)
+        console.print(
+            f"Downloaded {len(downloaded)} file(s) "
+            f"({format_size(total_size)}) → {config.download.local_dir}/"
+        )
+
+        _split_downloaded(downloaded, splitter)
+    finally:
+        downloader.disconnect()
+
+
+# ── Watch mode ───────────────────────────────────────────────────────────────
+
+def do_watch(config: AppConfig) -> None:
+    """Continuously watch remote log files for changes (no downloading)."""
+    if config.download.mode == "local":
+        _do_watch_local(config)
+    else:
+        _do_watch_sftp(config)
+
+
+def _do_watch_sftp(config: AppConfig) -> None:
+    """Watch roboRIO log files via SFTP."""
+    downloader = LogDownloader(
+        roborio=config.roborio,
+        remote_paths=config.download.remote_paths,
+        file_extensions=config.download.file_extensions,
+        local_dir=config.download.local_dir,
+        tracker=DownloadTracker(Path(config.download.tracker_file)),
+    )
+
+    if not downloader.connect_with_retry():
+        console.print("[red]Failed to connect via SFTP[/red]")
+        return
+
+    console.print("[bold]Watching roboRIO log files (Ctrl+C to stop)...[/bold]\n")
+    try:
+        for change in downloader.monitor_changes(duration=float("inf"), poll_interval=0.5):
+            console.print(_format_change(change))
+    except KeyboardInterrupt:
+        console.print("\n[dim]Stopped watching[/dim]")
+    finally:
+        downloader.disconnect()
+
+
+def _do_watch_local(config: AppConfig) -> None:
+    """Watch local source directory for log file changes."""
+    if config.download.local_source_dir is None:
+        console.print("[red]download.local_source_dir must be set in local mode[/red]")
+        return
+
+    watcher = LocalDownloader(
+        source_dir=config.download.local_source_dir,
+        file_extensions=config.download.file_extensions,
+        local_dir=config.download.local_dir,
+        tracker=DownloadTracker(Path(config.download.tracker_file)),
+    )
+
+    console.print(
+        f"[bold]Watching {config.download.local_source_dir} "
+        f"(Ctrl+C to stop)...[/bold]\n"
+    )
+    try:
+        for change in watcher.monitor_changes(duration=float("inf"), poll_interval=0.5):
+            console.print(_format_change(change))
+    except KeyboardInterrupt:
+        console.print("\n[dim]Stopped watching[/dim]")
+
+
+# ── Clear roboRIO logs ───────────────────────────────────────────────────────
+
+def do_clear_rio(config: AppConfig) -> None:
+    """Delete all log files from the roboRIO."""
+    downloader = LogDownloader(
+        roborio=config.roborio,
+        remote_paths=config.download.remote_paths,
+        file_extensions=config.download.file_extensions,
+        local_dir=config.download.local_dir,
+        tracker=DownloadTracker(Path(config.download.tracker_file)),
+    )
+
+    if not downloader.connect_with_retry():
+        console.print("[red]Failed to connect via SFTP[/red]")
+        return
+
+    try:
+        files = downloader.list_remote_files()
+        if not files:
+            console.print("[dim]No log files found on roboRIO[/dim]")
+            return
+
+        console.print(f"\n[bold]Files to delete ({len(files)}):[/bold]")
+        total_size = 0
+        for f in files:
+            total_size += f.size
+            console.print(f"  {f.full_path}  [dim]({format_size(f.size)})[/dim]")
+
+        answer = console.input(
+            f"\n[bold yellow]Delete {len(files)} file(s) "
+            f"({format_size(total_size)}) from roboRIO? [y/N] [/bold yellow]"
+        )
+        if answer.strip().lower() not in ("y", "yes"):
+            console.print("[dim]Aborted[/dim]")
+            return
+
+        deleted = downloader.clear_remote_files()
+        console.print(
+            f"[green]Deleted {len(deleted)} file(s) "
+            f"({format_size(total_size)}) from roboRIO[/green]"
+        )
     finally:
         downloader.disconnect()
 
@@ -173,14 +416,18 @@ def _do_list_local(config: AppConfig, tracker: DownloadTracker) -> None:
         console.print("[dim]No log files found in source directory[/dim]")
         return
 
+    idle_suffix = config.download.idle_suffix
     console.print(f"\n[bold]Log files in {config.download.local_source_dir} ({len(files)}):[/bold]")
     for f in files:
-        status = (
-            "[green]\u2713[/green]"
-            if tracker.is_downloaded(f.source_dir, f.filename, f.size)
-            else "[dim]\u00b7[/dim]"
-        )
-        console.print(f"  {status} {f.full_path}  [dim]({format_size(f.size)})[/dim]")
+        if _is_idle_file(f.filename, idle_suffix):
+            console.print(f"  [dim]~ {f.full_path}  ({format_size(f.size)}) idle[/dim]")
+        else:
+            status = (
+                "[green]\u2713[/green]"
+                if tracker.is_downloaded(f.source_dir, f.filename, f.size)
+                else "[dim]\u00b7[/dim]"
+            )
+            console.print(f"  {status} {f.full_path}  [dim]({format_size(f.size)})[/dim]")
 
 
 def _do_list_sftp(config: AppConfig, tracker: DownloadTracker) -> None:
@@ -203,14 +450,18 @@ def _do_list_sftp(config: AppConfig, tracker: DownloadTracker) -> None:
             console.print("[dim]No log files found on roboRIO[/dim]")
             return
 
+        idle_suffix = config.download.idle_suffix
         console.print(f"\n[bold]Log files on roboRIO ({len(files)}):[/bold]")
         for f in files:
-            status = (
-                "[green]\u2713[/green]"
-                if tracker.is_downloaded(f.remote_path, f.filename, f.size)
-                else "[dim]\u00b7[/dim]"
-            )
-            console.print(f"  {status} {f.full_path}  [dim]({format_size(f.size)})[/dim]")
+            if _is_idle_file(f.filename, idle_suffix):
+                console.print(f"  [dim]~ {f.full_path}  ({format_size(f.size)}) idle[/dim]")
+            else:
+                status = (
+                    "[green]\u2713[/green]"
+                    if tracker.is_downloaded(f.remote_path, f.filename, f.size)
+                    else "[dim]\u00b7[/dim]"
+                )
+                console.print(f"  {status} {f.full_path}  [dim]({format_size(f.size)})[/dim]")
     finally:
         downloader.disconnect()
 
@@ -221,6 +472,8 @@ def run_monitor(
     config: AppConfig,
     tracker: DownloadTracker,
     splitter: WpilogSplitter,
+    *,
+    debug: bool = False,
 ) -> None:
     """Main monitoring loop — watch for enabled->disabled and download logs.
 
@@ -346,22 +599,31 @@ def run_monitor(
 
             download_event.clear()
 
-            # Debounce: wait for the configured delay
-            delay = config.networktables.download_delay
-            timestamp = time.strftime("%H:%M:%S")
-            console.print(f"[{timestamp}] Waiting {delay:.0f}s for logs to flush...")
-            time.sleep(delay)
+            if debug:
+                # Debug mode: monitor remote files immediately, then download
+                timestamp = time.strftime("%H:%M:%S")
+                console.print(f"[{timestamp}] DEBUG: monitoring remote files...")
+                try:
+                    _do_debug_download(config, tracker, splitter)
+                except Exception as e:
+                    console.print(f"[red]Debug download failed: {e}[/red]")
+            else:
+                # Normal mode: debounce then download
+                delay = config.networktables.download_delay
+                timestamp = time.strftime("%H:%M:%S")
+                console.print(f"[{timestamp}] Waiting {delay:.0f}s for logs to flush...")
+                time.sleep(delay)
 
-            # If the robot got re-enabled during the delay, skip
-            if monitor.is_robot_enabled():
-                continue
+                # If the robot got re-enabled during the delay, skip
+                if monitor.is_robot_enabled():
+                    continue
 
-            timestamp = time.strftime("%H:%M:%S")
-            console.print(f"[{timestamp}] Downloading logs...")
-            try:
-                do_download(config, tracker, splitter)
-            except Exception as e:
-                console.print(f"[red]Download failed: {e}[/red]")
+                timestamp = time.strftime("%H:%M:%S")
+                console.print(f"[{timestamp}] Downloading logs...")
+                try:
+                    do_download(config, tracker, splitter)
+                except Exception as e:
+                    console.print(f"[red]Download failed: {e}[/red]")
 
             timestamp = time.strftime("%H:%M:%S")
             console.print(f"[{timestamp}] Monitoring for next enable/disable cycle...")
@@ -397,8 +659,16 @@ def main(argv: list[str] | None = None) -> None:
     tracker = DownloadTracker(Path(config.download.tracker_file))
     splitter = WpilogSplitter(config.download.local_dir)
 
+    if args.clear_rio:
+        do_clear_rio(config)
+        return
+
     if args.list:
         do_list(config)
+        return
+
+    if args.watch:
+        do_watch(config)
         return
 
     # Startup: split any existing multi-session files in the logs directory
@@ -409,7 +679,7 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     # Default: continuous monitoring mode
-    run_monitor(config, tracker, splitter)
+    run_monitor(config, tracker, splitter, debug=args.debug)
 
 
 if __name__ == "__main__":

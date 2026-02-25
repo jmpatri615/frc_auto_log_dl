@@ -30,6 +30,9 @@ class DownloadConfig:
     local_source_dir: Path | None = None  # Source directory for local mode (e.g. simulator output)
     file_extensions: list[str] = field(default_factory=lambda: [".wpilog"])
     tracker_file: str = ".downloaded_logs.json"
+    idle_suffix: str = "-disabled"        # files whose stem ends with this suffix are skipped as idle
+    stable_wait_interval: float = 1.0   # seconds between size-stability polls
+    stable_wait_timeout: float = 15.0   # max seconds to wait for sizes to stabilize
 
 
 @dataclass
@@ -115,7 +118,10 @@ def load_config(path: Path) -> AppConfig:
         remote_paths=dl_raw.get("remote_paths", ["/home/lvuser/logs", "/U/logs"]),
         local_source_dir=Path(local_source_raw) if local_source_raw else None,
         file_extensions=dl_raw.get("file_extensions", [".wpilog"]),
+        idle_suffix=dl_raw.get("idle_suffix", "-disabled"),
         tracker_file=dl_raw.get("tracker_file", ".downloaded_logs.json"),
+        stable_wait_interval=float(dl_raw.get("stable_wait_interval", 1.0)),
+        stable_wait_timeout=float(dl_raw.get("stable_wait_timeout", 15.0)),
     )
 
     # Build HubConfig
@@ -181,5 +187,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--download-all",
         action="store_true",
         help="Download all logs regardless of tracker state",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Monitor remote log file changes for 10s after disable (debug 0-byte files)",
+    )
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="Continuously watch remote log files for changes (no downloading)",
+    )
+    parser.add_argument(
+        "--clear-rio",
+        action="store_true",
+        help="Delete all log files from the roboRIO and exit",
     )
     return parser.parse_args(argv)

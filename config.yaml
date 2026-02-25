@@ -27,8 +27,15 @@ download:
   # File extensions to download (empty = all files)
   file_extensions:
     - ".wpilog"
+  # Skip log files whose stem ends with this suffix (disabled-period logs).
+  # Set to "" to disable idle filtering.
+  idle_suffix: "-disabled"
   # File to track already-downloaded files
   tracker_file: ".downloaded_logs.json"
+  # How often (seconds) to re-check file sizes while waiting for flush
+  stable_wait_interval: 1.0
+  # Max seconds to wait for file sizes to stop changing before downloading
+  stable_wait_timeout: 15.0
 
 hub:
   # NT4 proxy server port for client AdvantageScope connections

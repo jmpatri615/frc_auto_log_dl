@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,6 +14,7 @@ from rich.progress import (
 )
 
 from .download_tracker import DownloadTracker
+from .sftp_downloader import FileChange
 
 
 @dataclass
@@ -152,3 +155,57 @@ class LocalDownloader:
                     raise
 
         return downloaded
+
+    def monitor_changes(
+        self,
+        duration: float = float("inf"),
+        poll_interval: float = 0.5,
+    ) -> Generator[FileChange, None, None]:
+        """Poll the source directory and yield file change events.
+
+        Watches for new, growing, shrinking, and deleted files.
+        Runs until duration elapses (default: indefinitely).
+        """
+        Snapshot = dict[str, tuple[int, float | None]]
+
+        def _take_snapshot() -> Snapshot:
+            snap: Snapshot = {}
+            if not self._source_dir.is_dir():
+                return snap
+            for entry in self._source_dir.iterdir():
+                if not entry.is_file():
+                    continue
+                if self._file_extensions:
+                    if not any(entry.name.endswith(ext) for ext in self._file_extensions):
+                        continue
+                st = entry.stat()
+                snap[entry.name] = (st.st_size, st.st_mtime)
+            return snap
+
+        previous = _take_snapshot()
+        for filename, (size, mtime) in previous.items():
+            mtime_int = int(mtime) if mtime is not None else None
+            yield FileChange("NEW", filename, None, size, mtime_int)
+
+        deadline = time.monotonic() + duration
+        while time.monotonic() < deadline:
+            time.sleep(poll_interval)
+            current = _take_snapshot()
+
+            for filename, (size, mtime) in current.items():
+                mtime_int = int(mtime) if mtime is not None else None
+                if filename not in previous:
+                    yield FileChange("NEW", filename, None, size, mtime_int)
+                else:
+                    old_size = previous[filename][0]
+                    if size > old_size:
+                        yield FileChange("GREW", filename, old_size, size, mtime_int)
+                    elif size < old_size:
+                        yield FileChange("SHRUNK", filename, old_size, size, mtime_int)
+
+            for filename in previous:
+                if filename not in current:
+                    old_size = previous[filename][0]
+                    yield FileChange("DELETED", filename, old_size, None, None)
+
+            previous = current
